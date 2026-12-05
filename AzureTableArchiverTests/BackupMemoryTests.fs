@@ -6,8 +6,8 @@ open System
 open System.IO
 open System.Threading.Tasks
 open Expecto
-open Microsoft.Azure.Cosmos.Table
-open Moq
+open Azure.Data.Tables
+open MockTables
 open AzureTableArchiver
 open AzureTableArchiver.EntitySerialization
 
@@ -19,23 +19,12 @@ let private setting name fallback =
         | true, number when number > 0 -> number
         | _ -> invalidArg name "Expected a positive integer"
 
-// Generate pages on demand. Moq's invocation history otherwise roots every
-// returned Task (and its page), creating a leak in the test double itself.
+// Generate pages on demand; no retained list of pages or mock invocation results.
 let private mockClient query =
-    let table = Mock<CloudTable>(MockBehavior.Strict, [| box (Uri "https://example.com/large"); box (TableClientConfiguration()) |])
-    table.Setup(fun t -> t.ExecuteQuerySegmentedAsync(It.IsAny<TableQuery<DynamicTableEntity>>(), It.IsAny<TableContinuationToken>()))
-        .Returns<TableQuery<DynamicTableEntity>, TableContinuationToken>(fun _ token ->
-            table.Invocations.Clear()
-            query token) |> ignore
-    let client = Mock<CloudTableClient>(MockBehavior.Strict, [| box (StorageUri(Uri "https://example.com")); box (StorageCredentials()) |])
-    client.Setup(fun c -> c.GetTableReference("large")).Returns(table.Object) |> ignore
-    client.Object
+    clientForTable "large" (pageable query ignore)
 
 let private segment entities hasMore =
-    let result = BackupTests.createTableQuerySegment entities
-    if hasMore then
-        BackupTests.setTableQuerySegmentContinuation (TableContinuationToken()) result |> ignore
-    result
+    page (if hasMore then "next" else null) entities
 
 let private temporaryPath () = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())
 let private cleanup path = if Directory.Exists path then Directory.Delete(path, true)
@@ -55,7 +44,7 @@ let tests =
                 if page = pageCount then growth <- GC.GetTotalMemory(true) - baseline
                 // Empty continuation pages are legal, and isolate bookkeeping
                 // from row payloads, serialization, and filesystem allocations.
-                segment Seq.empty<DynamicTableEntity> (page < pageCount) |> Task.FromResult)
+                segment Seq.empty<TableEntity> (page < pageCount) |> Task.FromResult)
             do! Backup.dumpTableToJsonFiles client ("large", Path.GetTempPath())
             Expect.equal page pageCount "All continuation pages must be queried"
             printfn "Continuation heap growth: %d bytes over %d pages" growth (pageCount - 1000)
@@ -72,11 +61,11 @@ let tests =
                 livePages <- max livePages (references |> Seq.filter (fun r -> r.IsAlive) |> Seq.length)
                 let entities =
                     [ for row in 0 .. 7 ->
-                        DynamicTableEntity("partition", $"{page:D4}-{row:D2}", "",
-                            dict [ "payload", EntityProperty(String('x', 8192)) ]) ]
+                        entity "partition" ($"{page:D4}-{row:D2}")
+                            [ "payload", box (String('x', 8192)) ] ]
                 page <- page + 1
                 let result = segment entities (page < 32)
-                references.Add(WeakReference(result.Results))
+                references.Add(WeakReference(result.Values))
                 Task.FromResult(result))
             let path = temporaryPath ()
             try
@@ -96,7 +85,7 @@ let tests =
             let mutable written = 0
             let mutable queries = 0
             let mutable maxBoundaryLiveHeap = 0L
-            let mutable expectedToken = Unchecked.defaultof<TableContinuationToken>
+            let mutable expectedToken : string = null
             let client = mockClient (fun token ->
                 Expect.isTrue (Object.ReferenceEquals(token, expectedToken)) "Must forward the service continuation token unchanged"
                 maxBoundaryLiveHeap <- max maxBoundaryLiveHeap (GC.GetTotalMemory(true))
@@ -104,9 +93,9 @@ let tests =
                 let count = min pageSize (rows - written)
                 let entities =
                     [ for index in written .. written + count - 1 ->
-                        DynamicTableEntity($"partition{index / 1000:D6}", $"{index:D9}", "",
-                            dict [ "index", EntityProperty(index)
-                                   "payload", EntityProperty(String(char (int 'a' + index % 26), payloadChars)) ]) ]
+                        entity ($"partition{index / 1000:D6}") ($"{index:D9}")
+                            [ "index", box index
+                              "payload", box (String(char (int 'a' + index % 26), payloadChars)) ] ]
                 written <- written + count
                 let result = segment entities (written < rows)
                 expectedToken <- result.ContinuationToken
@@ -121,9 +110,9 @@ let tests =
                 for index in 0 .. rows - 1 do
                     let filename = Path.Combine(path, "large", $"partition{index / 1000:D6}", $"{index:D9}.json")
                     let json = File.ReadAllText(filename)
-                    let entity = DynamicTableEntity().LoadJson(json)
-                    Expect.equal entity.["index"].Int32Value.Value index "Missing, duplicated, or corrupted row"
-                    Expect.equal entity.["payload"].StringValue (String(char (int 'a' + index % 26), payloadChars)) "Corrupted payload"
+                    let entity = TableEntity().LoadJson(json)
+                    Expect.equal (entity.GetInt32("index").Value) index "Missing, duplicated, or corrupted row"
+                    Expect.equal (entity.GetString("payload")) (String(char (int 'a' + index % 26), payloadChars)) "Corrupted payload"
                     bytes <- bytes + FileInfo(filename).Length
                 Expect.equal (Directory.EnumerateFiles(path, "*.json", SearchOption.AllDirectories) |> Seq.length) rows "No extra or missing files"
                 Expect.equal queries ((rows - 1) / pageSize + 1) "No pages may be skipped or fetched twice"

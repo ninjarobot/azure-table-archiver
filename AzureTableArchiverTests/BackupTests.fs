@@ -3,161 +3,68 @@
 module BackupTests
 
 open System
-open System.Reflection
+open System.IO
+open System.Threading
+open System.Threading.Tasks
+open Azure
+open Azure.Data.Tables
+open Azure.Data.Tables.Models
 open Expecto
-open Microsoft.Azure.Cosmos.Table
-open Microsoft.Azure.Storage.Blob
-open Microsoft.Azure.Storage.DataMovement
 open Moq
 open AzureTableArchiver
-
-// TableResultSegment is sealed with internal setters - unmockable - using reflection to make instances for mocks.
-let createTableResultSegment (cloudTables:seq<CloudTable>) =
-    typeof<TableResultSegment>
-        .GetConstructor(BindingFlags.NonPublic ||| BindingFlags.Instance, null, [| typeof<System.Collections.Generic.List<CloudTable>> |], null)
-        .Invoke [| ResizeArray cloudTables |]
-        :?> TableResultSegment
-
-let setTableResultContinuation (continuationToken:TableContinuationToken) (tableResultSegment:TableResultSegment) =
-    typeof<TableResultSegment>
-        .GetProperty("ContinuationToken")
-        .SetValue(tableResultSegment, continuationToken)
-    tableResultSegment
-
-// TableQuerySegment is sealed with internal setters, have to use reflection to make instances for mocks.
-let createTableQuerySegment<'TResult> (results:seq<'TResult>) =
-    typeof<TableQuerySegment<'TResult>>
-        .GetConstructor(BindingFlags.NonPublic ||| BindingFlags.Instance, null, [| typeof<System.Collections.Generic.List<'TResult>> |], null)
-        .Invoke [| ResizeArray results |]
-        :?> TableQuerySegment<'TResult>
-
-let setTableQuerySegmentContinuation<'TResult> (continuationToken:TableContinuationToken) (tableQuerySegment:TableQuerySegment<'TResult>) =
-    typeof<TableQuerySegment<'TResult>>
-        .GetProperty("ContinuationToken")
-        .SetValue(tableQuerySegment, continuationToken)
-    tableQuerySegment
+open MockTables
 
 [<Tests>]
 let tests =
     testList "Backup" [
         testAsync "List tables with continuation" {
-            let tableResultSegmentWithContinuation =
-                [ "foo"; "bar"; "baz" ] |> List.map(fun tableName ->
-                    CloudTable(Uri $"https://whatever.com/{tableName}")
-                )
-                |> createTableResultSegment
-                |> setTableResultContinuation (TableContinuationToken())
-            let tableResultSegmentNoContinuation =
-                [ "fizz"; "buzz" ] |> List.map(fun tableName ->
-                    CloudTable(Uri $"https://whatever.com/{tableName}")
-                )
-                |> createTableResultSegment
-            let cloudTableClient = Mock<CloudTableClient>(StorageUri (Uri "https://whatever.com"), StorageCredentials())
-            cloudTableClient.Setup(fun client -> client.ListTablesSegmentedAsync(It.IsNotNull<TableContinuationToken>()))
-                .ReturnsAsync(tableResultSegmentNoContinuation) |> ignore
-            cloudTableClient.Setup(fun client -> client.ListTablesSegmentedAsync(null))
-                .ReturnsAsync(tableResultSegmentWithContinuation) |> ignore
-            let! tables = Backup.listStorageTables (cloudTableClient.Object)
-            Expect.sequenceEqual tables ["foo";"bar";"baz";"fizz";"buzz"] "Incorrect tables returned"
-        }
-        testAsync "Test all this reflection works since it's not mockable" {
-            let cloudTableClient = Mock<CloudTableClient>(StorageUri (Uri "https://whatever.com"), StorageCredentials())
-            cloudTableClient.Setup(fun client -> client.GetTableReference(It.IsAny()))
-                .Returns<string>(fun name ->
-                    let cloudTable = Mock<CloudTable>(Uri $"https://wbatever.com/{name}", TableClientConfiguration())
-                    cloudTable.Setup(fun table -> table.ExecuteQuerySegmentedAsync(It.IsAny<TableQuery<DynamicTableEntity>>(), null))
-                        .ReturnsAsync(createTableQuerySegment [DynamicTableEntity("hello", "world")]) |> ignore
-                    cloudTable.Object) |> ignore
-            let cloudTable = cloudTableClient.Object.GetTableReference "hi"
-            Expect.equal cloudTable.Name "hi" "Returned wrong name for cloud table"
-            let! result = cloudTable.ExecuteQuerySegmentedAsync(TableQuery<DynamicTableEntity>(), null) |> Async.AwaitTask
-            Expect.isNotNull result "Result was null"
-            Expect.hasLength result.Results 1 "Expected one result"
-            Expect.isNotNull result.Results.[0] "First result is null"
-            Expect.equal result.Results.[0].PartitionKey "hello" "Wrong entity partition key"
-            Expect.equal result.Results.[0].RowKey "world" "Wrong entity row key"
+            let mutable disposed = false
+            let mutable calls = 0
+            let pages = pageable (fun token ->
+                calls <- calls + 1
+                let names, next =
+                    match token with
+                    | null -> ["foo"; "bar"; "baz"], "next"
+                    | "next" -> ["fizz"; "buzz"], null
+                    | _ -> failtest "Unexpected continuation token"
+                page next (names |> List.map (fun name -> TableModelFactory.TableItem(name))) |> Task.FromResult) (fun () -> disposed <- true)
+            let client = Mock<TableServiceClient>(MockBehavior.Strict)
+            client.Setup(fun c -> c.QueryAsync(It.IsAny<string>(), It.IsAny<Nullable<int>>(), It.IsAny<CancellationToken>())).Returns(pages) |> ignore
+            let! tables = Backup.listStorageTables client.Object
+            Expect.sequenceEqual tables ["foo"; "bar"; "baz"; "fizz"; "buzz"] "Incorrect tables returned"
+            Expect.equal calls 2 "All pages must be queried"
+            Expect.isTrue disposed "Table listing enumerator must be disposed"
         }
         testAsync "Dump table to files" {
-            let mockTableResults =
-                [ "table1" ] |> List.map(fun tableName ->
-                    CloudTable(Uri $"https://whatever.com/{tableName}")
-                )
-                |> createTableResultSegment
-            let cloudTableClient = Mock<CloudTableClient>(StorageUri (Uri "https://whatever.com"), StorageCredentials())
-            cloudTableClient.Setup(fun client -> client.GetTableReference("table1"))
-                .Returns<string>(fun name ->
-                    let cloudTable = Mock<CloudTable>(Uri $"https://wbatever.com/{name}", TableClientConfiguration())
-                    cloudTable.Setup(fun table -> table.ExecuteQuerySegmentedAsync(It.IsAny<TableQuery<DynamicTableEntity>>(), null))
-                        .ReturnsAsync(createTableQuerySegment [
-                            DynamicTableEntity("one", "thing", "", ["foo", EntityProperty "bar"] |> dict)
-                            DynamicTableEntity("one", "more", "", ["foo", EntityProperty "baz"] |> dict)
-                            DynamicTableEntity("another", "item", "", ["foo", EntityProperty 13] |> dict)
-                        ]) |> ignore
-                    cloudTable.Object) |> ignore
-            let temporaryTestFiles = IO.Path.Combine(IO.Path.GetTempPath(), Guid.NewGuid().ToString())
-            do! Backup.dumpTableToJsonFiles cloudTableClient.Object ("table1", temporaryTestFiles)
+            let rows = [
+                entity "one" "thing" ["foo", box "bar"]
+                entity "one" "more" ["foo", box "baz"]
+                entity "another" "item" ["foo", box 13]
+            ]
+            let client = clientForTable "table1" (AsyncPageable.FromPages([page null rows]))
+            let path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())
             try
-                Expect.isTrue (System.IO.Directory.Exists(IO.Path.Combine(temporaryTestFiles, "table1"))) "table1 directory doesn't exist"
-                Expect.isTrue (System.IO.Directory.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "one"))) "table1/one directory doesn't exist"
-                Expect.isTrue (System.IO.Directory.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "another"))) "table1/another directory doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "one", "thing.json"))) "table1/one/thing.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "one", "more.json"))) "table1/one/more.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "another", "item.json"))) "table1/another/item.json file doesn't exist"
+                do! Backup.dumpTableToJsonFiles client ("table1", path)
+                for partition, row in ["one", "thing"; "one", "more"; "another", "item"] do
+                    Expect.isTrue (File.Exists(Path.Combine(path, "table1", partition, row + ".json"))) "Row file must exist"
             finally
-                IO.Directory.Delete(temporaryTestFiles, true)
+                if Directory.Exists path then Directory.Delete(path, true)
         }
         testAsync "Backup multiple tables to directories and files" {
-            let mockTableResults =
-                [ "table1"; "table2"; "table3" ] |> List.map(fun tableName ->
-                    CloudTable(Uri $"https://whatever.com/{tableName}")
-                )
-                |> createTableResultSegment
-            let cloudTableClient = Mock<CloudTableClient>(StorageUri (Uri "https://whatever.com"), StorageCredentials())
-            cloudTableClient.Setup(fun client -> client.ListTablesSegmentedAsync(null)) // not testing continuation here.
-                .ReturnsAsync(mockTableResults) |> ignore
-            cloudTableClient.Setup(fun client -> client.GetTableReference("table1"))
-                .Returns<string>(fun name ->
-                    let cloudTable = Mock<CloudTable>(Uri $"https://wbatever.com/{name}", TableClientConfiguration())
-                    cloudTable.Setup(fun table -> table.ExecuteQuerySegmentedAsync(It.IsAny<TableQuery<DynamicTableEntity>>(), null))
-                        .ReturnsAsync(createTableQuerySegment [
-                            DynamicTableEntity("one", "thing", "", ["foo", EntityProperty "bar"] |> dict)
-                            DynamicTableEntity("one", "more", "", ["foo", EntityProperty "baz"] |> dict)
-                            DynamicTableEntity("another", "item", "", ["foo", EntityProperty 13] |> dict)
-                        ]) |> ignore
-                    cloudTable.Object) |> ignore
-            cloudTableClient.Setup(fun client -> client.GetTableReference("table2"))
-                .Returns<string>(fun name ->
-                    let cloudTable = Mock<CloudTable>(Uri $"https://wbatever.com/{name}", TableClientConfiguration())
-                    cloudTable.Setup(fun table -> table.ExecuteQuerySegmentedAsync(It.IsAny<TableQuery<DynamicTableEntity>>(), null))
-                        .ReturnsAsync(createTableQuerySegment [
-                            DynamicTableEntity("two", "number7", "", ["seven", EntityProperty 7] |> dict)
-                            DynamicTableEntity("two", "number8", "", ["eight", EntityProperty 8.0] |> dict)
-                            DynamicTableEntity("another", "number", "", ["nine", EntityProperty "9"] |> dict)
-                        ]) |> ignore
-                    cloudTable.Object) |> ignore
-            cloudTableClient.Setup(fun client -> client.GetTableReference("table3"))
-                .Returns<string>(fun name ->
-                    let cloudTable = Mock<CloudTable>(Uri $"https://wbatever.com/{name}", TableClientConfiguration())
-                    cloudTable.Setup(fun table -> table.ExecuteQuerySegmentedAsync(It.IsAny<TableQuery<DynamicTableEntity>>(), null))
-                        .ReturnsAsync(createTableQuerySegment [
-                            DynamicTableEntity("three", "things", "", ["foo", EntityProperty "bar"] |> dict)
-                            DynamicTableEntity("three", "items", "", ["foo", EntityProperty "baz"] |> dict)
-                        ]) |> ignore
-                    cloudTable.Object) |> ignore
-            let! temporaryTestFiles = Backup.backupTables (Backup.listStorageTables cloudTableClient.Object) (Backup.dumpTableToJsonFiles cloudTableClient.Object) Backup.GeneratedBackupPath
+            let names = ["table1"; "table2"; "table3"]
+            let client = Mock<TableServiceClient>(MockBehavior.Strict)
+            client.Setup(fun c -> c.QueryAsync(It.IsAny<string>(), It.IsAny<Nullable<int>>(), It.IsAny<CancellationToken>()))
+                .Returns(AsyncPageable.FromPages([page null (names |> List.map (fun name -> TableModelFactory.TableItem(name)))])) |> ignore
+            for name in names do
+                let table = Mock<TableClient>(MockBehavior.Strict)
+                table.Setup(fun t -> t.QueryAsync<TableEntity>(It.IsAny<string>(), It.IsAny<Nullable<int>>(), It.IsAny<System.Collections.Generic.IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+                    .Returns(AsyncPageable.FromPages([page null [entity "partition" name ["foo", box name]]])) |> ignore
+                client.Setup(fun c -> c.GetTableClient(name)).Returns(table.Object) |> ignore
+            let! path = Backup.BackupTables client.Object
             try
-                Expect.isTrue (System.IO.Directory.Exists(IO.Path.Combine(temporaryTestFiles, "table1"))) "table1 directory doesn't exist"
-                Expect.isTrue (System.IO.Directory.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "one"))) "table1/one directory doesn't exist"
-                Expect.isTrue (System.IO.Directory.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "another"))) "table1/another directory doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "one", "thing.json"))) "table1/one/thing.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "one", "more.json"))) "table1/one/more.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table1", "another", "item.json"))) "table1/another/item.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table2", "two", "number7.json"))) "table2/two/number7.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table2", "two", "number8.json"))) "table2/two/number8.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table2", "another", "number.json"))) "table2/another/number.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table3", "three", "things.json"))) "table3/three/things.json file doesn't exist"
-                Expect.isTrue (System.IO.File.Exists(IO.Path.Combine(temporaryTestFiles, "table3", "three", "items.json"))) "table3/three/items.json file doesn't exist"
+                for name in names do
+                    Expect.isTrue (File.Exists(Path.Combine(path, name, "partition", name + ".json"))) "Every table must be backed up"
             finally
-                IO.Directory.Delete(temporaryTestFiles, true)
+                if Directory.Exists path then Directory.Delete(path, true)
         }
     ]

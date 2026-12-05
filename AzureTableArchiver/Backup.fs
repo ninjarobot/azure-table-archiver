@@ -4,7 +4,7 @@ namespace AzureTableArchiver
 
 open System
 open System.IO
-open Microsoft.Azure.Cosmos.Table
+open Azure.Data.Tables
 open EntitySerialization
 
 module Backup =
@@ -26,41 +26,50 @@ module Backup =
             }
 
     /// List all of the storage tables in the account.
-    let listStorageTables (cloudTableClient:CloudTableClient) : ListTables =
+    let listStorageTables (tableServiceClient:TableServiceClient) : ListTables =
         async {
-            let rec getTables (continuationToken) (acc:CloudTable list) =
+            let! cancellationToken = Async.CancellationToken
+            let pages = tableServiceClient.QueryAsync(cancellationToken = cancellationToken).AsPages().GetAsyncEnumerator(cancellationToken)
+            let names = ResizeArray<string>()
+            let rec getTables () =
                 async {
-                    let! tablesResult = cloudTableClient.ListTablesSegmentedAsync(continuationToken) |> Async.AwaitTask
-                    if isNull tablesResult.ContinuationToken then
-                        return acc @ (List.ofSeq tablesResult.Results)
-                    else
-                        return! getTables tablesResult.ContinuationToken (acc @ List.ofSeq tablesResult.Results)
+                    let! hasPage = pages.MoveNextAsync().AsTask() |> Async.AwaitTask
+                    if hasPage then
+                        for table in pages.Current.Values do names.Add table.Name
+                        return! getTables ()
                 }
-            let! allTables = getTables null []
-            return allTables |> List.map (fun t -> t.Name)
+            try
+                do! getTables ()
+                return List.ofSeq names
+            finally
+                pages.DisposeAsync().AsTask().GetAwaiter().GetResult()
         }
 
     /// Query for all the data in the table and write each record to a JSON file.
-    let dumpTableToJsonFiles (cloudTableClient:CloudTableClient) : DumpTable =
+    let dumpTableToJsonFiles (tableServiceClient:TableServiceClient) : DumpTable =
         fun (tableName, filePath) ->
             async {
-                let cloudTable = cloudTableClient.GetTableReference tableName
-                let rec queryAndWrite (continuationToken:TableContinuationToken) =
+                let! cancellationToken = Async.CancellationToken
+                let table = tableServiceClient.GetTableClient tableName
+                let pages = table.QueryAsync<TableEntity>(cancellationToken = cancellationToken).AsPages().GetAsyncEnumerator(cancellationToken)
+                let rec queryAndWrite () =
                     async {
-                        let! queryResult = cloudTable.ExecuteQuerySegmentedAsync(TableQuery<DynamicTableEntity>(), continuationToken) |> Async.AwaitTask
-                        for entity in queryResult.Results do
-                            let filename = System.IO.Path.Combine(filePath, tableName, entity.PartitionKey, $"{entity.RowKey}.json")
-                            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(filePath, tableName, entity.PartitionKey)) |> ignore
-                            do! System.IO.File.WriteAllTextAsync(filename, entity.ToJson()) |> Async.AwaitTask
-                        if not <| isNull queryResult.ContinuationToken then
-                            // Tail-call the next page rather than retaining one
-                            // async completion continuation for every query page.
-                            return! queryAndWrite queryResult.ContinuationToken
+                        let! hasPage = pages.MoveNextAsync().AsTask() |> Async.AwaitTask
+                        if hasPage then
+                            for entity in pages.Current.Values do
+                                let filename = System.IO.Path.Combine(filePath, tableName, entity.PartitionKey, $"{entity.RowKey}.json")
+                                System.IO.Directory.CreateDirectory(System.IO.Path.Combine(filePath, tableName, entity.PartitionKey)) |> ignore
+                                do! System.IO.File.WriteAllTextAsync(filename, entity.ToJson(), cancellationToken) |> Async.AwaitTask
+                            // Consume and write one page before requesting the next.
+                            return! queryAndWrite ()
                     }
-                do! queryAndWrite null
+                try
+                    do! queryAndWrite ()
+                finally
+                    pages.DisposeAsync().AsTask().GetAwaiter().GetResult()
             }
 
     /// Backs tables up to a generated directory in the temporary folder.
-    let BackupTables (tableClient:CloudTableClient) =
+    let BackupTables (tableClient:TableServiceClient) =
         backupTables (listStorageTables tableClient) (dumpTableToJsonFiles tableClient) GeneratedBackupPath
 

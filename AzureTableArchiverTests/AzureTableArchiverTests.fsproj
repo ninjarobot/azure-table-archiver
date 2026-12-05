@@ -9,10 +9,12 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="MockTables.fs" />
     <Compile Include="BackupTests.fs" />
     <Compile Include="BackupPaginationTests.fs" />
     <Compile Include="BackupMemoryTests.fs" />
     <Compile Include="EntitySerializationTests.fs" />
+    <Compile Include="IntegrationTests.fs" />
     <Compile Include="Main.fs" />
   </ItemGroup>
 
@@ -26,5 +28,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AzureTableArchiver\AzureTableArchiver.fsproj" />
+    <None Include="Fixtures/legacy-entity.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -7,8 +7,9 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open Microsoft.Azure.Cosmos.Table
-open Moq
+open Azure
+open Azure.Data.Tables
+open MockTables
 open AzureTableArchiver
 open AzureTableArchiver.EntitySerialization
 
@@ -16,15 +17,10 @@ let private temporaryPath () = Path.Combine(Path.GetTempPath(), Guid.NewGuid().T
 let private cleanup path = if Directory.Exists path then Directory.Delete(path, true)
 
 let private mockClient query =
-    let table = Mock<CloudTable>(MockBehavior.Strict, [| box (Uri "https://example.com/paged"); box (TableClientConfiguration()) |])
-    table.Setup(fun t -> t.ExecuteQuerySegmentedAsync(It.IsAny<TableQuery<DynamicTableEntity>>(), It.IsAny<TableContinuationToken>()))
-        .Returns<TableQuery<DynamicTableEntity>, TableContinuationToken>(fun _ token -> query token) |> ignore
-    let client = Mock<CloudTableClient>(MockBehavior.Strict, [| box (StorageUri(Uri "https://example.com")); box (StorageCredentials()) |])
-    client.Setup(fun c -> c.GetTableReference("paged")).Returns(table.Object) |> ignore
-    client.Object
+    clientForTable "paged" (pageable query ignore)
 
 let private segment token entities =
-    BackupTests.createTableQuerySegment entities |> BackupTests.setTableQuerySegmentContinuation token
+    page token entities
 
 [<Tests>]
 let tests =
@@ -44,22 +40,22 @@ let tests =
                 cleanup path
         }
         testAsync "Empty continuation pages preserve tokens and prior row contents" {
-            let tokens = [| null; TableContinuationToken(); TableContinuationToken(); TableContinuationToken(); null |]
+            let tokens = [| null; "page1"; "page2"; "page3"; null |]
             let mutable calls = 0
             let path = temporaryPath ()
             let client = mockClient (fun token -> task {
                 Expect.isLessThan calls 4 "Must stop after the final page"
                 Expect.isTrue (Object.ReferenceEquals(token, tokens.[calls])) "Continuation tokens must be forwarded unchanged"
                 if calls >= 2 then
-                    let previous = DynamicTableEntity().LoadJson(File.ReadAllText(Path.Combine(path, "paged", "a", "one.json")))
-                    Expect.equal previous.["value"].Int32Value.Value 42 "Prior page contents must be readable upon entering the next query"
+                    let previous = TableEntity().LoadJson(File.ReadAllText(Path.Combine(path, "paged", "a", "one.json")))
+                    Expect.equal (previous.GetInt32("value").Value) 42 "Prior page contents must be readable upon entering the next query"
                 // Check prior output before yielding, then exercise an
                 // asynchronously completed SDK task as well as immediate tasks.
                 do! Task.Delay(1)
                 let rows =
                     match calls with
-                    | 1 -> [DynamicTableEntity("a", "one", "", dict ["value", EntityProperty(42)])]
-                    | 3 -> [DynamicTableEntity("b", "two", "", dict ["value", EntityProperty("last")])]
+                    | 1 -> [entity "a" "one" ["value", box 42]]
+                    | 3 -> [entity "b" "two" ["value", box "last"]]
                     | _ -> []
                 calls <- calls + 1
                 return segment tokens.[calls] rows
@@ -67,10 +63,10 @@ let tests =
             try
                 do! Backup.dumpTableToJsonFiles client ("paged", path)
                 Expect.equal calls 4 "Empty pages with continuation must not terminate the backup"
-                let first = DynamicTableEntity().LoadJson(File.ReadAllText(Path.Combine(path, "paged", "a", "one.json")))
-                let last = DynamicTableEntity().LoadJson(File.ReadAllText(Path.Combine(path, "paged", "b", "two.json")))
-                Expect.equal first.["value"].Int32Value.Value 42 "First nonempty page content must round trip"
-                Expect.equal last.["value"].StringValue "last" "Last page content must round trip"
+                let first = TableEntity().LoadJson(File.ReadAllText(Path.Combine(path, "paged", "a", "one.json")))
+                let last = TableEntity().LoadJson(File.ReadAllText(Path.Combine(path, "paged", "b", "two.json")))
+                Expect.equal (first.GetInt32("value").Value) 42 "First nonempty page content must round trip"
+                Expect.equal (last.GetString("value")) "last" "Last page content must round trip"
                 Expect.equal (Directory.GetFiles(path, "*.json", SearchOption.AllDirectories).Length) 2 "Every row must be written once"
             finally
                 cleanup path
@@ -78,13 +74,13 @@ let tests =
         testAsync "Query failure propagates and stops pagination" {
             let mutable calls = 0
             let failure = InvalidOperationException("Injected SDK query failure")
-            let token = TableContinuationToken()
+            let token = "next"
             let client = mockClient (fun _ ->
                 calls <- calls + 1
                 if calls = 1 then
-                    segment token [DynamicTableEntity("a", "one")] |> Task.FromResult
+                    segment token [TableEntity("a", "one")] |> Task.FromResult
                 else
-                    Task.FromException<TableQuerySegment<DynamicTableEntity>>(failure))
+                    Task.FromException<Page<TableEntity>>(failure))
             let path = temporaryPath ()
             try
                 let! result = Backup.dumpTableToJsonFiles client ("paged", path) |> Async.Catch
@@ -102,7 +98,7 @@ let tests =
             let mutable calls = 0
             let client = mockClient (fun _ ->
                 calls <- calls + 1
-                segment (TableContinuationToken()) [DynamicTableEntity("a", "one")] |> Task.FromResult)
+                segment "next" [TableEntity("a", "one")] |> Task.FromResult)
             let path = temporaryPath ()
             // Make the destination a file, so creating the table directory fails.
             File.WriteAllText(path, "not a directory")
@@ -121,7 +117,7 @@ let tests =
             let client = mockClient (fun _ ->
                 calls <- calls + 1
                 if calls = 2 then cancellation.Cancel()
-                segment (TableContinuationToken()) [DynamicTableEntity("a", $"row{calls}")] |> Task.FromResult)
+                segment "next" [TableEntity("a", $"row{calls}")] |> Task.FromResult)
             let path = temporaryPath ()
             try
                 let operation = Async.StartAsTask(Backup.dumpTableToJsonFiles client ("paged", path), cancellationToken = cancellation.Token)

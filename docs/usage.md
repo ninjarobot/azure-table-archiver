@@ -2,7 +2,7 @@ Usage
 =========
 
 Backup and restore of tables and interaction with blob containers leverages the 
-`CloudTableClient` and `CloudBlobClient` instances created by the application
+`Azure.Data.Tables.TableServiceClient` and `CloudBlobClient` instances created by the application
 hosting the library. The responsibility of authentication with the table and blob
 services is handled by the hosting application.
 
@@ -15,7 +15,9 @@ This snippet creates a backup of tables to a local directory and then copies tha
 directory to a blob container for archival.
 
 ```fsharp
-let tableClient = CloudStorageAccount.Parse(sourceConnString).CreateCloudTableClient()
+open Azure.Data.Tables
+
+let tableClient = TableServiceClient(sourceConnString)
 let archiveBlobClient = Microsoft.Azure.Storage.CloudStorageAccount.Parse(archiveBlobsConnString).CreateCloudBlobClient()
 
 // Createa a backup to a local temporary directory
@@ -50,8 +52,10 @@ be used to move a set of tables between two accounts or from a Storage Account t
 CosmosDB.
 
 ```fsharp
-let sourceTableClient = CloudStorageAccount.Parse(sourceConnString).CreateCloudTableClient()
-let targetTableClient = CloudStorageAccount.Parse(targetConnString).CreateCloudTableClient()
+open Azure.Data.Tables
+
+let sourceTableClient = TableServiceClient(sourceConnString)
+let targetTableClient = TableServiceClient(targetConnString)
 
 // Backup to a local temporary directory,
 let! backupPath = Backup.BackupTables sourceTableClient
@@ -60,3 +64,23 @@ let! backupPath = Backup.BackupTables sourceTableClient
 do! Restore.restoreTables targetTableClient backupPath
 Console.WriteLine "Tables restored."
 ```
+
+### Migrating from the Cosmos Table SDK
+
+The table API now uses `Azure.Data.Tables` instead of `Microsoft.Azure.Cosmos.Table`.
+This is a source/binary breaking change for callers: replace `CloudTableClient`
+with `TableServiceClient`, and `DynamicTableEntity` with `TableEntity`.
+`PropertyValue.AsObject` and `PropertyValue.OfObject` convert between archive values
+and CLR objects rather than the old SDK's `EntityProperty` wrappers. `EdmType` now
+belongs to `AzureTableArchiver.EntitySerialization` and retains the original numeric
+identifiers in archives.
+
+Existing JSON archives remain compatible, including all eight EDM property types.
+Keys still come from directory/file names; server timestamps and ETags are not archived.
+Restore uses `UpsertEntityAsync` with `TableUpdateMode.Replace`, not merge, and
+continues to leave records that are absent from the archive untouched.
+
+`TableServiceClient` supports both Azure Storage and Cosmos DB Table API endpoints.
+It can also be constructed with an endpoint and a token or shared-key credential;
+the hosting application remains responsible for authentication. Blob synchronization
+continues to use the existing Storage Data Movement library and `CloudBlobClient`.
